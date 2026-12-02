@@ -81,6 +81,7 @@ ASSET_STREAM_CHUNK_BYTES = 64 * 1024
 UPLOAD_STAGING_TTL_SECONDS = 60 * 60
 JOB_RETENTION_SECONDS = 7 * 24 * 60 * 60
 MAX_WEB_STORAGE_BYTES = 20 * 1024 * 1024 * 1024
+SCOPE_CACHE_LIMIT = 512
 MAX_WORKSPACE_STORAGE_BYTES = 10 * 1024 * 1024 * 1024
 MIN_FREE_SPACE_BYTES = 512 * 1024 * 1024
 REQUEST_HEADER_TIMEOUT_SECONDS = 15.0
@@ -473,11 +474,14 @@ def progress_for_run(run_dir: Path) -> tuple[int, str]:
         return 100, "报告生成"
     if lifecycle_state in {ANALYSIS_COMPLETED, REPORT_GENERATING}:
         return 92, "报告生成"
-    state = _analysis_state(run_dir)
-    if state == "completed" and (run_dir / SUCCESS_MANIFEST_NAME).is_file():
-        return 100, "报告生成"
-    if state == "degraded" and (run_dir / "degraded_manifest.json").is_file() and report_variants_ready(run_dir):
-        return 100, "报告生成（部分分析能力降级）"
+    success = run_dir / SUCCESS_MANIFEST_NAME
+    degraded = run_dir / "degraded_manifest.json"
+    if success.is_file() or degraded.is_file():
+        state = _analysis_state(run_dir)
+        if state == "completed" and success.is_file():
+            return 100, "报告生成"
+        if state == "degraded" and report_variants_ready(run_dir) and degraded.is_file():
+            return 100, "报告生成（部分分析能力降级）"
     if (run_dir / "postprocess_change_log.json").is_file():
         return 92, "报告生成"
     if (run_dir / "final_derived_result.json").is_file() or (run_dir / "validated_normalized_result.json").is_file():
@@ -639,8 +643,12 @@ def report_variants_ready(run_dir: Path) -> bool:
 
 def _job_reports_published(job: dict[str, Any], run_dir: Path) -> bool:
     # Full artifact/input validation happens at completion and restart, not on every poll.
-    expected = {"completed": COMPLETED, "degraded": DEGRADED}.get(str(job.get("status")))
-    return expected is not None and expected == _run_state(run_dir)
+    status = str(job.get("status"))
+    return status in {"completed", "degraded"} and _published_state(status, _run_state(run_dir))
+
+
+def _published_state(status: str, lifecycle: str) -> bool:
+    return (status == "completed" and lifecycle == COMPLETED) or (status == "degraded" and lifecycle == DEGRADED)
 
 
 def _content_disposition(value: str) -> tuple[str, str | None]:
@@ -800,6 +808,7 @@ class JobStore:
         self.state_backup_path = root / "jobs.json.bak"
         self.workspace_id = _identity_value(workspace_id, "workspace_id", DEFAULT_WORKSPACE_ID)
         self._lock = threading.RLock()
+        self._strategy_cache: dict[Path, tuple[tuple[int, ...], bool]] = {}
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="flayr-job")
         self._running_processes: dict[str, subprocess.Popen] = {}
         self._deleting_jobs: set[str] = set()
@@ -1522,8 +1531,6 @@ class JobStore:
         workspace_id: str | None = None,
     ) -> list[dict[str, Any]]:
         with self._lock:
-            for job in self.jobs.values():
-                self._refresh_progress_locked(job)
             owner = _identity_value(owner_id, "owner_id", DEFAULT_OWNER_ID) if owner_id is not None else None
             workspace = _identity_value(workspace_id, "workspace_id", self.workspace_id) if workspace_id is not None else None
             jobs = sorted(
@@ -1531,20 +1538,27 @@ class JobStore:
                 key=lambda item: str(item.get("created_at") or ""),
                 reverse=True,
             )
+            for job in jobs:
+                self._refresh_progress_locked(job)
             return [dict(job) for job in jobs]
 
     def public(self, job: dict[str, Any]) -> dict[str, Any]:
         status = str(job.get("status") or "failed")
         run_dir = Path(str(job.get("run_dir") or ""))
-        if _run_state(run_dir) in {FAILED, UNPUBLISHED} or (
-            status in {"completed", "degraded"} and not _job_reports_published(job, run_dir)
-        ):
+        strategy_level = self._strategy_level(run_dir)
+        report_dir = run_dir.expanduser()
+
+        def has_report_file(name: str) -> bool:
+            # Most in-progress runs have no reports. Existing ones still take the full check.
+            return (report_dir / name).is_file() and _safe_servable_asset(report_dir, name) is not None
+
+        has_bd_report = has_report_file("bd_report.html")
+        has_legacy_report = has_report_file("report.html")
+        has_creator_report = has_report_file("creator_report.html")
+        lifecycle = _run_state(run_dir)
+        reports_ready = _published_state(status, lifecycle)
+        if lifecycle in {FAILED, UNPUBLISHED} or (status in {"completed", "degraded"} and not reports_ready):
             status = "failed"
-        analysis_scope = self._read_analysis_scope(run_dir)
-        reports_ready = status in {"completed", "degraded"} and _job_reports_published(job, run_dir)
-        has_bd_report = _safe_servable_asset(run_dir, "bd_report.html") is not None
-        has_legacy_report = _safe_servable_asset(run_dir, "report.html") is not None
-        has_creator_report = _safe_servable_asset(run_dir, "creator_report.html") is not None
         has_report = has_bd_report or has_legacy_report
         workspace_id = str(job.get("workspace_id") or DEFAULT_WORKSPACE_ID)
         scoped_job_url = f"/api/workspaces/{workspace_id}/jobs/{job.get('id')}"
@@ -1575,24 +1589,43 @@ class JobStore:
             "progress": int(job.get("progress") or 0),
             "phase": job.get("phase") or "素材处理与转写",
             "estimated_remaining_seconds": int(job.get("estimated_remaining_seconds") or 0),
-            "strategy_level": analysis_scope == "strategy",
+            "strategy_level": strategy_level,
             "degraded_reason": job.get("degraded_reason") or "",
             "failure_reason": job.get("failure_reason") or "",
             "report_url": report_url,
             "bd_report_url": bd_report_url,
             "creator_report_url": creator_report_url,
-            "run_state": _run_state(run_dir),
+            "run_state": lifecycle,
             "report_kind": "audience" if (has_bd_report or has_creator_report) else ("legacy" if has_legacy_report else ""),
         }
 
-    @staticmethod
-    def _read_analysis_scope(run_dir: Path) -> str:
+    def _strategy_level(self, run_dir: Path) -> bool:
+        path = run_dir / "analysis.json"
         try:
-            payload = json.loads((run_dir / "analysis.json").read_text(encoding="utf-8"))
+            # Open even on hits: an unreadable or replaced report must not inherit a badge.
+            with path.open(encoding="utf-8") as stream:
+                def version() -> tuple[int, ...]:
+                    st = os.fstat(stream.fileno())
+                    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+                # On Windows ctime can mean creation time, not last metadata change.
+                current = None if sys.platform == "win32" else version()
+                if current is not None:
+                    with self._lock:
+                        cached = self._strategy_cache.get(path)
+                        if cached is not None and cached[0] == current:
+                            return cached[1]
+                payload = json.load(stream)
+                scope = payload.get("analysis_scope") if isinstance(payload, dict) else None
+                strategy = isinstance(scope, dict) and scope.get("level") == "strategy"
+                if current is not None and version() == current:
+                    with self._lock:
+                        if path not in self._strategy_cache and len(self._strategy_cache) >= SCOPE_CACHE_LIMIT:
+                            del self._strategy_cache[next(iter(self._strategy_cache))]
+                        self._strategy_cache[path] = current, strategy
+                return strategy
         except (OSError, json.JSONDecodeError, UnicodeError):
-            return ""
-        scope = payload.get("analysis_scope") if isinstance(payload, dict) else None
-        return str(scope.get("level") or "") if isinstance(scope, dict) else ""
+            return False
 
     def _refresh_progress_locked(self, job: dict[str, Any]) -> None:
         if job.get("status") not in {"queued", "running"}:
